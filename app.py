@@ -1,224 +1,162 @@
-# app.py - Simplified Neuro-Symbolic UI with Clear Sources
-import streamlit as st
+"""Streamlit UI for the upgraded Neuro-Symbolic Deep Research Framework.
+
+Uses the core framework in `framework.py` (model-agnostic chat completion,
+typed GBNF Planner with search/finish actions, GBNF-constrained Critic, and
+symbolic duplicate-query feedback).
+"""
+
 import json
-import time
 import os
 import re
-# Import the model engine
+import time
+import streamlit as st
 from llama_cpp import Llama
-# Import the search tool
 from langchain_community.tools import DuckDuckGoSearchRun
-# Import grammar constraint
-from llama_cpp.llama_grammar import LlamaGrammar
 
-# ==========================================
-# 1. UI CONFIGURATION & STYLING
-# ==========================================
-st.set_page_config(
-    page_title="Neuro-Symbolic Deep Research",
-    page_icon="🧠",
-    layout="centered"
+from framework import (
+    CRITIC_GBNF,
+    CRITIC_SYSTEM_PROMPT,
+    PLANNER_GBNF,
+    PLANNER_SYSTEM_PROMPT,
+    LocalLLMWrapper,
+    _format_memory,
+    parse_json_action,
 )
 
-# Custom CSS for a cleaner look
-st.markdown("""
-<style>
-    .stButton>button {
-        width: 100%;
-        border-radius: 20px;
-        height: 3em;
-        background-color: #0E1117;
-        color: white;
-        border: 1px solid #30333F;
-    }
-    .stButton>button:hover {
-        background-color: #262730;
-        border-color: #4F8BF9;
-    }
-    /* Style for source links to make them look professional */
-    a.source-link {
-        color: #4F8BF9 !important;
-        text-decoration: none;
-        font-family: monospace;
-        display: block;
-        padding: 4px 0;
-    }
-    a.source-link:hover {
-        text-decoration: underline;
-    }
-    .report-container {
-        border: 1px solid #e0e0e0;
-        padding: 20px;
-        border-radius: 10px;
-        margin-top: 20px;
-    }
-</style>
-""", unsafe_allow_html=True)
+st.set_page_config(
+    page_title="Neuro-Symbolic Deep Research",
+    page_icon="NS",
+    layout="centered",
+)
 
-# ==========================================
-# 2. BACKEND SETUP
-# ==========================================
-# Path to your local quantized model file
-MODEL_PATH = "./Meta-Llama-3-8B-Instruct.Q4_K_M.gguf"
-N_CTX = 8192 # Context window size
+MODEL_PATH = os.environ.get("SLM_MODEL_PATH", "./Meta-Llama-3-8B-Instruct-Q4_K_M.gguf")
+N_CTX = 8192
+
 
 @st.cache_resource
-def load_model():
-    """Loads the model once and caches it to avoid reloading."""
-    print(f"[SYSTEM] Loading model from {MODEL_PATH}...")
-    # Initialize Llama model for CPU execution
+def load_wrapper() -> LocalLLMWrapper:
     llm = Llama(
         model_path=MODEL_PATH,
         n_ctx=N_CTX,
-        n_gpu_layers=-1, # -1 means use CPU for all layers
-        verbose=False
+        n_gpu_layers=-1,
+        verbose=False,
     )
-    return llm
+    return LocalLLMWrapper(llm, model_name=os.path.basename(MODEL_PATH))
 
-@st.cache_resource
-def load_grammar():
-    """Defines the GBNF grammar to force strictly valid JSON output."""
-    gbnf_string = r"""
-        root ::= "{" space "\"rationale\"" space ":" space string "," space "\"query\"" space ":" space string "}"
-        string ::= "\"" ( [^"\\] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}) )* "\""
-        space ::= [ \t\n\r]*
-    """
-    return LlamaGrammar.from_string(gbnf_string)
 
-# Initialize the search tool
-search_tool = DuckDuckGoSearchRun()
+def extract_links(text: str):
+    links = re.findall(r"(https?://\S+)", text)
+    return sorted(set(link.rstrip('.,;)"\'') for link in links))
 
-def extract_links(search_results_text):
-    """Helper function to extract URLs from search result text."""
-    # Basic regex to find http/https URLs
-    url_pattern = r'(https?://\S+)'
-    links = re.findall(url_pattern, search_results_text)
-    # Clean trailing punctuation often caught by regex
-    clean_links = [link.rstrip('.,;)"\']') for link in links]
-    # Return unique links only
-    return list(set(clean_links))
 
-# ==========================================
-# 3. CORE AGENT LOGIC (HIDDEN FROM USER)
-# ==========================================
-def generate_constrained_plan(llm, grammar, objective, context, history):
-    """Phase 1: Neural Planner + Symbolic Grammar Gate"""
-    history_str = "\n".join([f"- {q}" for q in history]) if history else "None."
-    # System prompt to guide the agent
-    prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
-You are an autonomous research agent. Objective: {objective}. Context: {context}. Past Queries: {history_str}.
-INSTRUCTIONS: Output a JSON object with keys "rationale" and "query". Output ONLY JSON.<|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
+st.title("Neuro-Symbolic Deep Research")
+st.caption("Local multi-hop research agent with GBNF grammar-constrained decoding and Critic filtering.")
 
-    # Generate with grammar constraint
-    output = llm(prompt, max_tokens=200, grammar=grammar, temperature=0.1)
-    text_output = output['choices'][0]['text']
-    try:
-        # Parse the guaranteed valid JSON
-        return json.loads(text_output)
-    except json.JSONDecodeError:
-        # This should theoretically never happen with an active grammar
-        return None
-
-def run_critic(llm, query, data):
-    """Phase 3: Neural Critic for Data Verification"""
-    # Discriminative prompt for binary classification
-    prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
-Query: {query}. Data snippet: {data[:1500]}. Does this snippet contain relevant facts to answer the query? Answer strictly YES or NO.<|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
-    output = llm(prompt, max_tokens=10)
-    decision = output['choices'][0]['text'].strip().upper()
-    return "YES" in decision
-
-# ==========================================
-# 4. MAIN UI LAYOUT
-# ==========================================
-st.title("🧠 Neuro-Symbolic Deep Research")
-st.caption("Autonomous agent powered by local Llama-3-8B with Grammar Constraints.")
-
-# --- Sidebar for Settings ---
 with st.sidebar:
     st.header("Configuration")
-    # Slider to control how many research steps the agent takes
-    max_iter = st.slider("Research Depth (Iterations)", min_value=2, max_value=7, value=4, help="More iterations allow for deeper, multi-hop research but take longer.")
+    max_iter = st.slider("Max Research Iterations", min_value=2, max_value=7, value=5)
     st.divider()
-    st.markdown("**Framework Status:** Ready")
     st.caption(f"Model: {os.path.basename(MODEL_PATH)}")
 
-# --- Main Input Area ---
-user_query = st.text_area("Enter your research objective:", height=100, 
-                         value="Identify the host city for the 2028 Summer Olympics. Then, find the average temperature in that city during the month of July. Finally, suggest three outdoor Olympic events suitable for that specific weather.",
-                         help="Describe the complex, multi-step information you want the agent to find.")
+user_query = st.text_area(
+    "Research Objective:",
+    height=100,
+    value="Identify the host city for the 2028 Summer Olympics, its typical July weather, and three suitable outdoor events.",
+)
 
-# The main action button
-run_button = st.button("Initiate Deep Research Cycle")
+if st.button("Initiate Research"):
+    wrapper = load_wrapper()
+    search_tool = DuckDuckGoSearchRun()
 
-# --- Main Execution Logic ---
-if run_button:
-    # Initialize internal state variables
-    context_text = "No knowledge gathered yet."
-    history_list = []
-    sources_list = [] # To store URLs
-    
-    # Load backend components (cached so it's fast after first run)
-    llm_engine = load_model()
-    grammar_engine = load_grammar()
-        
-    # THE RECURSIVE LOOP (Hidden behind a single loading spinner)
-    with st.spinner("Performing autonomous deep research... Please wait, this requires significant on-device computation."):
-        start_time = time.time()
-        # Main loop controlled by max_iter setting
-        for i in range(max_iter):
-            # --- Step 1: Plan & Constrain ---
-            action_json = generate_constrained_plan(llm_engine, grammar_engine, user_query, context_text, history_list)
-            if not action_json: break # Stop if planning fails entirely
-            query = action_json.get('query')
-            # Prevent infinite loops by checking history
-            if query in history_list: continue
-            history_list.append(query)
+    facts = []
+    history = []
+    history_norm = set()
+    sources = []
+    feedback_note = ""
+    final_answer = ""
 
-            # --- Step 2: Execute Tool & Capture Sources ---
+    with st.spinner("Running neuro-symbolic research loop..."):
+        t0 = time.perf_counter()
+        for step in range(1, max_iter + 1):
+            mem_str = _format_memory(facts)
+            hist_str = "\n".join(f"- {q}" for q in history) if history else "None."
+            user_prompt = (
+                f"QUESTION: {user_query}\n\n"
+                f"VERIFIED FACTS:\n{mem_str}\n\n"
+                f"PAST SEARCH QUERIES:\n{hist_str}\n"
+            )
+            if feedback_note:
+                user_prompt += f"\nSYSTEM NOTE: {feedback_note}\n"
+            user_prompt += "\nProduce your next JSON action:"
+
+            plan_res = wrapper.chat(
+                PLANNER_SYSTEM_PROMPT,
+                user_prompt,
+                max_tokens=220,
+                temperature=0.1,
+                gbnf_str=PLANNER_GBNF,
+            )
+            action_obj, _ = parse_json_action(plan_res["text"])
+            if not action_obj:
+                break
+
+            if action_obj["action"] == "finish":
+                final_answer = action_obj["argument"]
+                break
+
+            query = action_obj["argument"]
+            q_norm = query.strip().lower()
+            if not q_norm or q_norm in history_norm:
+                feedback_note = (
+                    f'Query "{query}" was already executed. Formulate a distinct query '
+                    'or choose action "finish".'
+                )
+                continue
+
+            feedback_note = ""
+            history.append(query)
+            history_norm.add(q_norm)
+
             try:
-                search_result = search_tool.run(query)
-                # Extract URLs from the raw text result for evidence
-                links = extract_links(search_result)
-                sources_list.extend(links)
+                raw_result = search_tool.run(query)
+                sources.extend(extract_links(raw_result))
             except Exception:
-                search_result = "" # Handle tool failures gracefully
+                raw_result = ""
 
-            # --- Step 3: Verify Data (Critic) ---
-            # Only add data to context if the Critic marks it as relevant ("YES")
-            if search_result and run_critic(llm_engine, query, search_result):
-                snippet = search_result[:1000] + "..."
-                context_text += f"\n[Fact]: {snippet}"
+            if raw_result:
+                critic_prompt = (
+                    f"RESEARCH QUESTION: {user_query}\n"
+                    f"SEARCH QUERY: {query}\n"
+                    f"PASSAGE [Web Result]: {raw_result[:1400]}\n\n"
+                    "Is this passage useful for answering the research question? Answer YES or NO."
+                )
+                c_res = wrapper.chat(
+                    CRITIC_SYSTEM_PROMPT,
+                    critic_prompt,
+                    max_tokens=4,
+                    temperature=0.0,
+                    gbnf_str=CRITIC_GBNF,
+                )
+                if c_res["text"].strip().upper().startswith("YES"):
+                    facts.append((f"Search #{step}: {query}", raw_result[:1000]))
 
-        # --- Final Step: Synthesize Answer ---
-        # Prompt the model to act as a final analyst using only gathered facts
-        final_prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
-You are a senior research analyst. Synthesize a comprehensive, well-structured answer based ONLY on the following verified notes. Do not use outside knowledge. User Question: {user_query}. Notes: {context_text}. Use Markdown formatting for the final report.<|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
-        final_output = llm_engine(final_prompt, max_tokens=1500)
-        result_text = final_output['choices'][0]['text']
-        total_time = time.time() - start_time
+        if not final_answer:
+            synth_prompt = (
+                f"Synthesize a clear, well-structured Markdown report answering the user's question "
+                f"grounded strictly in the verified notes below.\n\n"
+                f"QUESTION: {user_query}\n\nVERIFIED NOTES:\n{_format_memory(facts)}"
+            )
+            s_res = wrapper.chat("You are a concise research analyst.", synth_prompt, max_tokens=1200, temperature=0.1)
+            final_answer = s_res["text"]
 
-    # ===========================
-    # RESULTS DISPLAY SECTION
-    # ===========================
+        elapsed = time.perf_counter() - t0
+
     st.divider()
     st.subheader("Final Research Report")
-    st.caption(f"Generative cycle completed in {total_time:.2f} seconds based on {len(history_list)} distinct search actions.")
-    
-    # 1. Display the Final Answer
-    with st.container():
-        st.markdown(f'<div class="report-container">{result_text}</div>', unsafe_allow_html=True)
+    st.caption(f"Completed in {elapsed:.2f}s across {len(history)} search queries and {len(facts)} verified notes.")
+    st.markdown(final_answer)
 
-    # 2. Display Sources in a separate, clear section below
-    if sources_list:
-        st.subheader("📚 Verified Research Sources")
-        st.markdown("The agent extracted data from the following external URLs during its research cycle:")
-        # De-duplicate links so the list is clean
-        unique_sources = sorted(list(set(sources_list)))
-        source_container = st.container()
-        with source_container:
-            for i, link in enumerate(unique_sources):
-                # Create a clean, numbered list of clickable links
-                st.markdown(f'{i+1}. <a href="{link}" target="_blank" class="source-link">{link}</a>', unsafe_allow_html=True)
-    else:
-        st.warning("No external sources were successfully verified by the critic during this run.")
+    if sources:
+        st.subheader("Extracted Sources")
+        for idx, url in enumerate(sorted(set(sources)), 1):
+            st.markdown(f"{idx}. [{url}]({url})")
